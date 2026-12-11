@@ -54,7 +54,7 @@ MIGRATION_158_PATH = (
     Path(__file__).resolve().parent.parent
     / "alembic"
     / "versions"
-    / "158_backfill_system_category_source_keys.py"
+    / "162_backfill_system_category_source_keys.py"
 )
 
 
@@ -1507,7 +1507,7 @@ async def test_pre_upgrade_renamed_default_migration_158_and_rule_pack_install(
 
 
 @pytest.mark.asyncio
-async def test_migration_158_backfills_system_categories_and_groups_idempotently(
+async def test_migration_162_backfills_system_categories_and_groups_idempotently(
     session: AsyncSession, test_user: User, test_workspace: Workspace
 ):
     migration = _load_migration_158()

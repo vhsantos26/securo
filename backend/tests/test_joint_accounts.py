@@ -4260,7 +4260,7 @@ def test_migration_168_backfill_links_and_ranks_duplicate_conn_ext():
         Path(__file__).resolve().parents[1]
         / "alembic"
         / "versions"
-        / "168_account_fingerprint_and_links.py"
+        / "172_account_fingerprint_and_links.py"
     )
     source = mig_path.read_text(encoding="utf-8")
     assert "ON CONFLICT (account_id, connection_id) DO NOTHING" in source
