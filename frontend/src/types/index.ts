@@ -14,6 +14,13 @@ export interface User {
    * `email` until then.
    */
   pending_email?: string | null
+  /**
+   * The day the operator of a managed instance closes this account on
+   * (ADR 0059, ISO date). Until then it reads and exports and writes nothing.
+   */
+  closing_on?: string | null
+  /** The operator of a managed instance opened this account, so it is the one that pays for it. */
+  is_account_holder?: boolean
 }
 
 export interface AdminUser {
@@ -32,6 +39,23 @@ export interface AdminUserList {
   total: number
 }
 
+export interface AdminWorkspace {
+  id: string
+  name: string
+  kind: string
+  status: WorkspaceStatus
+  status_changed_at: string | null
+  /** Emails of the members with the owner role. */
+  owners: string[]
+  /** Email of the account that manages it; a managed workspace may have no owner member. */
+  manager: string | null
+}
+
+export interface AdminWorkspaceList {
+  items: AdminWorkspace[]
+  total: number
+}
+
 /** One field an administrative action touched, with its old and new value. */
 export interface AccessLogFieldChange {
   from?: string | boolean | null
@@ -46,8 +70,12 @@ export interface AccessLogFieldChange {
 export interface AdminAccessLogEntry {
   id: string
   actor_email: string
-  target_email: string
+  /** The account's address; null for an entry about a workspace. */
+  target_email: string | null
   target_user_id: string | null
+  /** The workspace acted on, with the name it had at the time. */
+  target_workspace_id?: string | null
+  target_workspace_name?: string | null
   action: string
   /** Every field the action changed, keyed by field name (#556). */
   changes?: Record<string, AccessLogFieldChange> | null
@@ -61,6 +89,34 @@ export interface AdminAccessLogList {
   total: number
 }
 
+/** One limited counter of the account and what it holds now (ADR 0049). */
+export interface QuotaUsage {
+  counter: string
+  current: number
+  maximum: number
+}
+
+/** The account's own limits. `enforced` false: the instance sets none. */
+export interface MyQuotas {
+  enforced: boolean
+  /** The operator's page about the limits, when it set one. */
+  info_url: string | null
+  /** False when the account fits every limit, or has none. */
+  above: boolean
+  /** When an excess starts to have an effect (ADR 0055); null, never. */
+  effective_at: string | null
+  in_effect: boolean
+  /** Bank sync stops while the account holds more connections than its limit. */
+  sync_paused: boolean
+  /** Only the bounded counters; an unbounded one is never listed. */
+  counters: QuotaUsageExcess[]
+}
+
+/** A bounded counter with how many to remove to fit it. */
+export interface QuotaUsageExcess extends QuotaUsage {
+  excess: number
+}
+
 export interface Passkey {
   id: string
   name: string
@@ -70,6 +126,27 @@ export interface Passkey {
   backed_up: boolean | null
   created_at: string
   last_used_at: string | null
+}
+
+export interface AccessToken {
+  id: string
+  /** The member who created the token. */
+  user_id: string
+  name: string
+  token_prefix: string
+  /** `<resource>:read` or `<resource>:write`; write includes read. */
+  scopes: string[]
+  created_at: string
+  expires_at: string | null
+  last_used_at: string | null
+  revoked_at: string | null
+  /** False once the token is revoked or expired. */
+  is_active: boolean
+}
+
+export interface AccessTokenCreated extends AccessToken {
+  /** Plaintext secret. Only present in the create response. */
+  token: string
 }
 
 export interface PasskeyOptionsResponse {
@@ -86,6 +163,9 @@ export type WorkspaceRole = 'owner' | 'editor' | 'viewer' | 'manager'
 
 export type WorkspaceKind = 'personal' | 'business'
 
+/** A suspended workspace is read and exported, never changed (ADR 0052). */
+export type WorkspaceStatus = 'active' | 'suspended'
+
 export interface Workspace {
   id: string
   name: string
@@ -93,6 +173,7 @@ export interface Workspace {
   // still has to render. Writes are narrowed to WorkspaceKind.
   kind: string
   is_archived: boolean
+  status: WorkspaceStatus
   default_currency: string
   locale: string | null
   /** The calendar this workspace keeps its books in, or null to follow the
@@ -130,12 +211,84 @@ export interface WorkspaceIntegration {
   legacy_connection_count: number
 }
 
+/** A pending invitation, as the workspace owner sees it (ADR 0062). `link` is
+ *  only set when the instance can't send email, for the owner to pass on. */
+export interface WorkspaceInvitation {
+  id: string
+  email: string
+  role: WorkspaceRole
+  created_at: string
+  expires_at: string
+  link: string | null
+}
+
+/** What the holder of an invitation link sees before accepting it. */
+export interface InvitationPreview {
+  workspace_name: string
+  invited_by: string | null
+  email: string
+  role: WorkspaceRole
+  expires_at: string
+}
+
+export type OnboardingAudience = 'personal' | 'couple' | 'business'
+
+/** The first-run conversation's tree (GET /onboarding). Ids only: the words
+ *  live in the locale files under `onboardingChat`. */
+export interface OnboardingCatalog {
+  audiences: OnboardingAudience[]
+  intents: Record<OnboardingAudience, string[]>
+  branches: Record<string, Record<string, string[]>>
+  max_intents: number
+}
+
+export interface OnboardingAnswers {
+  audience: OnboardingAudience
+  intents: string[]
+  branch: Record<string, string>
+  /** Where their numbers come from: the destination picked last. */
+  numbers?: 'accounts' | 'import' | 'dashboard'
+}
+
+export interface OnboardingState {
+  catalog: OnboardingCatalog
+  answers: (Partial<OnboardingAnswers> & { skipped?: boolean; moved_to?: string }) | null
+  can_open_business: boolean
+  assistant: boolean
+}
+
+export type OnboardingFinding =
+  | { kind: 'top_category'; month: string; category: string; amount: number; share: number; next_category?: string; ratio?: number; currency: string }
+  | { kind: 'reserve'; average_expenses: number; months: number; target: number; covered: number; currency: string }
+  | { kind: 'subscriptions'; count: number; monthly: number; currency: string }
+
+export interface OnboardingDiscovery {
+  intent: string | null
+  state: 'no_data' | 'with_data'
+  finding: OnboardingFinding | null
+}
+
+/** Which first steps a workspace has already taken (GET /dashboard/getting-started). */
+export interface GettingStartedProgress {
+  accounts: boolean
+  transactions: boolean
+  bank_connection: boolean
+  budget: boolean
+  goal: boolean
+  shared: boolean
+}
+
 export interface UserPreferences {
   language?: string
   date_format?: string
   currency_display?: string
   display_name?: string
   onboarding_completed?: boolean
+  /** The first access confirmed the language and theme. */
+  first_access_confirmed?: boolean
+  /** The first steps card on the dashboard: shown while active, gone once
+   *  hidden or finished. Only set for accounts that went through the welcome. */
+  getting_started?: 'active' | 'hidden' | 'done'
   /** Saved portfolio-performance selections, keyed by workspace id. */
   performance_views?: Record<string, SavedPerformanceView[]>
 }
@@ -190,6 +343,27 @@ export interface ConnectionInstitution {
   logo_url: string | null
 }
 
+export type AccountConnectionLinkStatus = 'active' | 'pending' | 'rejected'
+export type AccountConnectionLinkAction = 'confirm' | 'reject'
+
+export interface AccountConnectionLink {
+  id: string
+  account_id: string
+  connection_id: string
+  external_id: string
+  is_primary_feed: boolean
+  status: AccountConnectionLinkStatus
+  last_synced_at?: string | null
+  created_at: string
+  account_name?: string | null
+  account_masked_number?: string | null
+  account_currency?: string | null
+  connection_name?: string | null
+  institution_name?: string | null
+  provider?: string | null
+  connection_status?: string | null
+}
+
 export interface BankConnection {
   id: string
   user_id: string
@@ -207,6 +381,7 @@ export interface BankConnection {
   // Institutions this link spans (issue #345). Empty for one-institution
   // providers — institution_name covers those.
   institutions: ConnectionInstitution[]
+  account_links?: AccountConnectionLink[]
   /** Set when a plugin syncs this connection: it is managed through that plugin connection. */
   plugin_connection_id?: string | null
   plugin_id?: string | null
@@ -293,6 +468,8 @@ export interface Account {
   payment_due_day: number | null
   next_close_date: string | null
   next_due_date: string | null
+  // The card's newest closed bill; null when there is none to speak of.
+  current_bill?: BillSettlement | null
   minimum_payment: number | null
   card_brand: string | null
   card_level: string | null
@@ -305,6 +482,20 @@ export interface Account {
   open_bill_total_primary?: number | null
   is_closed: boolean
   closed_at: string | null
+  connection_links?: AccountConnectionLink[]
+}
+
+/** What was paid of a closed credit-card bill. */
+export interface BillSettlement {
+  due_date: string // YYYY-MM-DD
+  total_amount: number
+  currency: string
+  status: 'open' | 'partial' | 'paid'
+  paid_amount: number
+  // Payments the bank has not confirmed yet, not part of paid_amount.
+  pending_amount: number
+  remaining_amount: number
+  last_payment_date: string | null
 }
 
 export interface CreditCardBill {
@@ -315,6 +506,8 @@ export interface CreditCardBill {
   total_amount: number
   currency: string
   minimum_payment: number | null
+  // Null while the bill is still open for purchases.
+  settlement?: BillSettlement | null
 }
 
 export interface AccountCard {
@@ -414,6 +607,15 @@ export interface Transaction {
    */
   fx_typed?: boolean
   attachment_count?: number
+  /**
+   * Reimbursement links (#1126). An anchor carries its amount less what its
+   * counterparts pay back (negative once paid back more than in full, null
+   * without a rate for a counterpart in another currency); a counterpart
+   * what is left of it once its allocations are taken off.
+   */
+  reimbursement_role?: 'anchor' | 'counterpart' | null
+  reimbursement_net?: number | null
+  reimbursement_unallocated?: number | null
   installment_number: number | null
   total_installments: number | null
   installment_total_amount: number | null
@@ -924,6 +1126,12 @@ export interface PluginCodeConsent {
   drops_code?: boolean
   /** Bank connections the change ends: their accounts stay, as manual ones. */
   unlinks?: number
+  /** MCP servers the agents would call, and on which host (ADR 0069). */
+  mcp_servers?: { key: string; name: Record<string, string>; host: string }[] | null
+  /** False when the plugin only describes MCP servers: nothing of it runs. */
+  runs_code?: boolean
+  /** On an update: MCP servers the new version no longer brings. */
+  removed_mcp_servers?: { key: string; name: Record<string, string>; host: string }[] | null
 }
 
 export interface PluginCatalogEntry {
@@ -977,7 +1185,7 @@ export interface PluginReportDefinition {
   description?: LocalizedText | null
   /** Computed by the plugin's code, which returns a view; otherwise a query Securo runs. */
   code?: boolean
-  inputs?: ('transactions' | 'accounts' | 'categories')[]
+  inputs?: ('transactions' | 'accounts' | 'categories' | 'goals')[]
   measure: 'expenses' | 'income' | 'net'
   group_by?: 'category' | 'category_group' | 'payee' | 'account' | 'month' | null
   chart: 'bar' | 'line' | 'area' | 'pie' | 'table'
@@ -1093,6 +1301,8 @@ export interface PluginContents {
     actions: { op: string; value?: string | boolean | null; category: PluginRef | null }[]
   }[]
   integrations?: PluginIntegration[]
+  /** MCP servers for the agents (ADR 0069): described, nothing runs. */
+  mcp_servers?: { key: string; name: Record<string, string>; description: Record<string, string> | null; host: string }[]
   network?: PluginHost[]
   api_scopes?: PluginScope[]
   themes?: PluginTheme[]
@@ -1349,6 +1559,42 @@ export interface FailedRow {
   error_reason: string
 }
 
+export interface HolidayCalendarCountry {
+  country: string
+  subdivisions: { code: string; name: string }[]
+}
+
+/** A brand charged again and again on a credit card (`/api/forecast/card-recurring`). */
+export interface CardRecurringItem {
+  key: string
+  brand: string
+  kind: 'subscription' | 'habit'
+  merchant_names: string[]
+  account_id: string
+  occurrence_count: number
+  months_with_charges: number
+  first_seen_date: string
+  last_seen_date: string
+  last_amount: string
+  monthly_cost: string
+  annual_cost: string
+  /** A subscription whose bill varies: monthly_cost is its average. */
+  amount_varies: boolean
+  currency: string
+  is_active: boolean
+}
+
+export interface CardRecurringResponse {
+  workspace_id: string
+  currency: string
+  items: CardRecurringItem[]
+  active_subscriptions_monthly: string
+  active_subscriptions_annual: string
+  habits_annual: string
+  installment_rows_left_out: number
+  unconverted_currencies: string[]
+}
+
 export interface RecurringTransaction {
   id: string
   user_id: string
@@ -1361,16 +1607,26 @@ export interface RecurringTransaction {
   frequency: 'monthly' | 'quarterly' | 'semiannual' | 'weekly' | 'biweekly' | 'yearly'
   weekend_adjustment: 'none' | 'previous_friday' | 'next_monday'
   day_of_month: number | null
+  business_day: number | null
+  count_saturdays: boolean
+  /** Country code with an optional subdivision: `BR`, `BR-SP`, `US-NY`. */
+  holiday_calendar: string | null
+  grace_days: number
+  match_keywords: string | null
+  amount_tolerance_percent: number
   start_date: string
   end_date: string | null
   is_active: boolean
   auto_generate: boolean
   next_occurrence: string
+  next_due_date?: string
   amount_primary: number | null
   fx_rate_used: number | null
   /** Split across categories: every occurrence starts with these parts. */
   has_category_lines?: boolean
   category_lines?: TransactionCategoryLine[]
+  /** `detected` when Securo created it from a pattern in the transactions (ADR 0077); null when a person made it. */
+  source?: 'detected' | null
 }
 
 // Read-only price-change projections. Derived from linked transaction
@@ -1569,9 +1825,17 @@ export interface AccountRunningBalancePoint {
 
 export interface BalanceHistory {
   current: DailyBalance[]
+  /**
+   * True when the curve counts rows linked by reimbursements for the user's
+   * share only (netting). False for the real balance, including a chart
+   * scoped to some accounts, which cannot net.
+   */
+  netted?: boolean
   opening_balance: number
   baseline: DailyBaseline[]
   comparison: DailyBalance[] | null
+  /** The months ("YYYY-MM") compared to: the ones asked for, or the server's default. */
+  comparison_months?: string[]
   comparison_month: string | null
   comparison_opening_balance: number | null
 }
@@ -1637,6 +1901,8 @@ export interface Asset {
   purchase_price: number | null
   sell_date: string | null
   sell_price: number | null
+  // True once sell_date has come; a sale dated later leaves the holding held until then.
+  is_sold: boolean
   growth_type: string | null
   growth_rate: number | null
   growth_frequency: string | null
@@ -1768,14 +2034,51 @@ export interface MarketSymbolQuote {
   quote_type: string | null
 }
 
+export type BenchmarkProvider = 'yahoo' | 'b3' | 'custom'
+
 export interface BenchmarkMatch {
   symbol: string
   name: string
   exchange: string | null
+  provider: BenchmarkProvider
+}
+
+export interface CustomBenchmarkComponent {
   provider: 'yahoo' | 'b3'
+  symbol: string
+  name: string
+  exchange: string | null
+  weight: number
+}
+
+export interface CustomBenchmark {
+  id: string
+  name: string
+  components: CustomBenchmarkComponent[]
+}
+
+export type CustomBenchmarkComponentInput = CustomBenchmarkComponent
+
+export interface CustomBenchmarkInput {
+  name: string
+  components: CustomBenchmarkComponentInput[]
 }
 
 export type PortfolioPerformancePeriod = '3m' | '6m' | 'ytd' | '1y' | '3y' | '5y'
+
+/** Time-weighted (how the holdings did) or money-weighted (how your money did). */
+export type PerformanceMethod = 'twr' | 'mwr'
+
+/** Per-point values and money moved, aligned with `points`, for range IRRs. */
+/** Money put in and money taken out on one date, both positive. */
+export type MoneyFlow = [number, number]
+
+export interface MoneyWeightedSeries {
+  values: number[]
+  flows: MoneyFlow[]
+  benchmark_values: Record<string, number[]>
+  benchmark_flows: Record<string, MoneyFlow[]>
+}
 
 export interface PortfolioPerformancePoint {
   date: string
@@ -1785,16 +2088,29 @@ export interface PortfolioPerformancePoint {
   benchmarks: Record<string, number>
 }
 
+export interface PortfolioRisk {
+  start_date: string
+  observations: number
+  annualized_return: number | null
+  annualized_volatility: number | null
+  max_drawdown: number | null
+  current_drawdown: number | null
+  sharpe: number | null
+  sortino: number | null
+  calmar: number | null
+}
+
 export interface BenchmarkPerformance {
   key: string
   symbol: string
-  provider: 'yahoo' | 'b3'
+  provider: BenchmarkProvider
   benchmark_return: number | null
   excess_return: number | null
   source_error?: 'unavailable' | 'rate_limited' | 'no_data' | 'no_fx_rate' | null
   // First date this benchmark is compared from. Later than the response's
   // start_date when the benchmark's history begins after the portfolio's.
   start_date: string | null
+  risk?: PortfolioRisk | null
 }
 
 export interface HoldingTradeImport {
@@ -1817,6 +2133,7 @@ export interface HoldingTradeImportIssue {
 export interface PortfolioPerformance {
   benchmark_symbol: string | null
   benchmark_provider: string | null
+  method: PerformanceMethod
   period: PortfolioPerformancePeriod
   start_date: string
   end_date: string
@@ -1825,12 +2142,26 @@ export interface PortfolioPerformance {
   excess_return: number | null
   benchmarks: BenchmarkPerformance[]
   points: PortfolioPerformancePoint[]
+  money_weighted?: MoneyWeightedSeries | null
+  risk?: PortfolioRisk | null
 }
 
 export interface AssetPriceRefreshResult {
   refreshed: number
   skipped: number
   rate_limited: number
+}
+
+export interface ArchivedAssetCounts {
+  count: number
+  by_wallet: Record<string, number>
+  ungrouped: number
+}
+
+// Cumulative net money put into the portfolio's assets, one point per day it changed.
+export interface PortfolioInvestedPoint {
+  date: string
+  amount: number
 }
 
 export interface AssetGroup {
@@ -1862,6 +2193,7 @@ export interface Goal {
   name: string
   target_amount: number
   current_amount: number
+  initial_amount?: number
   currency: string
   target_amount_primary: number | null
   current_amount_primary: number | null
@@ -1878,6 +2210,8 @@ export interface Goal {
   created_at: string
   updated_at: string
   percentage: number
+  remaining_amount?: number
+  is_debt_payoff?: boolean
   monthly_contribution: number | null
   on_track: 'ahead' | 'on_track' | 'behind' | 'overdue' | 'achieved' | null
   account_name: string | null
@@ -1890,12 +2224,15 @@ export interface GoalSummary {
   name: string
   target_amount: number
   current_amount: number
+  initial_amount?: number
   currency: string
   target_date: string | null
   status: string
   icon: string | null
   color: string | null
   percentage: number
+  remaining_amount?: number
+  is_debt_payoff?: boolean
   monthly_contribution: number | null
   on_track: string | null
 }
@@ -1957,6 +2294,7 @@ export interface ReportMeta {
   runway_date?: string | null
   lowest_balance?: number | null
   lowest_balance_date?: string | null
+  held_installments?: number | null
 }
 
 export interface ReportCompositionItem {
@@ -2792,16 +3130,74 @@ export interface LoanSchedule {
   installments: LoanInstallment[]
 }
 
+/**
+ * Transactions by their place in a reimbursement link: either side (`linked`),
+ * the original row that has reimbursements (`anchor`), a row that reimburses
+ * another (`counterpart`), or neither (`unlinked`).
+ */
+export type ReimbursementFilter = 'linked' | 'anchor' | 'counterpart' | 'unlinked'
+
+/** The row on the other side of a reimbursement allocation. */
+export interface ReimbursementLinkedTransaction {
+  id: string
+  account_id: string
+  description: string
+  date: string
+  amount: number | string
+  currency: string
+  type: 'debit' | 'credit'
+  /** What is left of the row once its allocations are taken off. */
+  unallocated: number | string
+}
+
+export interface ReimbursementAllocation {
+  id: string
+  anchor_id: string
+  counterpart_id: string
+  /** The part of the counterpart that pays the anchor back, in its currency. */
+  amount: number | string
+  created_at: string
+  transaction: ReimbursementLinkedTransaction
+}
+
+/** A transaction's reimbursement links, from its own side. */
+export interface TransactionReimbursements {
+  transaction_id: string
+  counterparts: ReimbursementAllocation[]
+  anchors: ReimbursementAllocation[]
+  unallocated: number | string
+  over_allocated: boolean
+  net_amount: number | string | null
+}
+
 export type AppNotificationKind =
   | 'connection_error'
   | 'recurring_failed'
   | 'budget_threshold'
   | 'flag_overdue'
   | 'reconciliation_pending'
+  | 'category_suggestions'
   | 'invoice_overdue'
   | 'group_expense'
   | 'group_settlement'
   | 'backup_failed'
+  | 'quota_excess'
+  | 'account_closing'
+  | 'agent_routine'
+  | 'recurring_detected'
+
+export type QuotaCounter =
+  | 'max_personal_workspaces'
+  | 'max_business_workspaces'
+  | 'max_bank_connections'
+  | 'max_members_per_workspace'
+
+export interface QuotaCounterExcess {
+  counter: QuotaCounter
+  current: number
+  maximum: number | null
+  excess: number
+}
 
 export interface NotificationPreference {
   kind: AppNotificationKind
@@ -2840,6 +3236,7 @@ export type AppNotification = {
     }
   | { kind: 'flag_overdue'; data: { count: number } }
   | { kind: 'reconciliation_pending'; data: { count: number } }
+  | { kind: 'category_suggestions'; data: { count: number } }
   | {
       kind: 'invoice_overdue'
       data: { invoice_id: string; name: string; date: string; amount: string; currency: string }
@@ -2865,6 +3262,16 @@ export type AppNotification = {
       }
     }
   | { kind: 'backup_failed'; data: { failed_at: string } }
+  | {
+      kind: 'quota_excess'
+      data: { effective_at: string; in_effect: boolean; sync_paused: boolean; counters: QuotaCounterExcess[] }
+    }
+  | { kind: 'account_closing'; data: { closing_on: string } }
+  | { kind: 'agent_routine'; data: { routine_id: string; run_id: string; agent_id: string; routine: string; title: string } }
+  | {
+      kind: 'recurring_detected'
+      data: { count: number; recurring_ids: string[]; trigger: 'sync' | 'first_sync' | 'import'; assistant: boolean }
+    }
 )
 
 export interface AppNotificationList {

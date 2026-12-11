@@ -51,11 +51,11 @@ async def test_rotating_active_profile_does_not_change_existing_connection(
         )
     await session.commit()
 
-    provider, resolved = await service.resolve_provider(
+    settings, resolved = await service.resolve_provider_settings(
         session, test_workspace.id, "pluggy", connection.provider_credential_id
     )
     assert resolved is not None and resolved.id == original.id
-    assert provider.settings.pluggy_client_id == "client-old"
+    assert settings.pluggy_client_id == "client-old"
     assert replacement.id != original.id
 
 
@@ -78,9 +78,7 @@ async def test_adopt_legacy_connections_binds_only_current_workspace(
         )
     await session.commit()
 
-    provider = AsyncMock()
-    provider.get_accounts = AsyncMock(return_value=[])
-    with patch("app.services.provider_credential_service.resolve_provider", return_value=(provider, active)):
+    with patch("app.providers.pluggy.PluggyProvider.get_accounts", new_callable=AsyncMock, return_value=[]):
         adopted = await service.adopt_legacy_pluggy_connections(session, test_workspace.id)
     await session.commit()
     await session.refresh(legacy)
@@ -101,14 +99,13 @@ async def test_legacy_connection_never_switches_to_new_active_profile_implicitly
     # This is the sync/reconnect path for a pre-feature connection whose
     # credential pointer is null. Without an environment fallback it must fail,
     # never silently use the newly active workspace profile.
-    with patch("app.services.provider_credential_service._instance_pluggy_configured", return_value=False):
-        with pytest.raises(ProviderNotConfiguredError):
-            await service.resolve_provider(
-                session,
-                test_workspace.id,
-                "pluggy",
-                prefer_environment_for_legacy=True,
-            )
+    with pytest.raises(ProviderNotConfiguredError):
+        await _resolve_provider_for_workspace(
+            session,
+            test_workspace.id,
+            "pluggy",
+            prefer_environment_for_legacy=True,
+        )
 
 
 @pytest.mark.asyncio
@@ -120,7 +117,7 @@ async def test_unavailable_pinned_credential_never_falls_back_to_environment_pro
     )
     with (
         patch(
-            "app.services.provider_credential_service.resolve_provider",
+            "app.services.provider_credential_service.resolve_provider_settings",
             new_callable=AsyncMock,
             side_effect=unavailable,
         ),
