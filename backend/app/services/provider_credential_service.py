@@ -21,11 +21,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import Settings, get_settings
 from app.models.bank_connection import BankConnection
 from app.models.workspace_provider_credential import WorkspaceProviderCredential
-from app.providers import all_known_providers, get_provider
+from app.providers import all_known_providers
 from app.providers.base import ProviderNotConfiguredError
 from app.providers.credentials import is_configured
 from app.providers.pluggy import PluggyProvider
-from app.services.provider_settings import resolve_settings
+from app.services.provider_settings import _workspace_overrides, resolve_settings
 
 
 _SALT = b"securo-workspace-provider-credentials-v1"
@@ -158,21 +158,23 @@ async def save_pluggy_credential(
     return credential
 
 
-async def resolve_provider(
+async def resolve_provider_settings(
     session: AsyncSession,
     workspace_id: uuid.UUID,
     provider: str,
     credential_id: uuid.UUID | None = None,
     prefer_environment_for_legacy: bool = False,
-):
-    """Return an integration instance configured for this workspace.
+    *,
+    fallback_settings: Settings | None = None,
+) -> tuple[Settings, WorkspaceProviderCredential | None]:
+    """Return the settings and profile for this workspace’s provider.
 
     The explicit ID is used by existing connections; an active profile is used
     for a new connect flow. Other providers use the instance settings.
     """
-    instance = await resolve_settings(session)
+    instance = fallback_settings or await resolve_settings(session, workspace_id)
     if provider != "pluggy":
-        return get_provider(provider, settings=instance), None
+        return instance, None
 
     credential = (
         await get_credential(session, workspace_id, provider, credential_id)
@@ -195,13 +197,9 @@ async def resolve_provider(
                 "An owner must configure them again."
             )
         settings = _with_pluggy_credentials(instance, credential.client_id, secret)
-        return PluggyProvider(settings=settings), credential
+        return settings, credential
 
-    if _instance_pluggy_configured(instance):
-        return PluggyProvider(settings=instance), None
-    raise ProviderNotConfiguredError(
-        "Pluggy is not configured for this workspace. Ask a workspace owner to configure it."
-    )
+    return instance, None
 
 
 async def integration_status(session: AsyncSession, workspace_id: uuid.UUID) -> dict:
@@ -224,12 +222,13 @@ async def integration_status(session: AsyncSession, workspace_id: uuid.UUID) -> 
             "updated_at": active.updated_at,
             "legacy_connection_count": legacy_count,
         }
-    instance = await resolve_settings(session)
+    instance = await resolve_settings(session, workspace_id)
     if _instance_pluggy_configured(instance):
+        source = "workspace" if await _workspace_overrides(session, workspace_id) else "environment"
         return {
             "provider": "pluggy",
             "configured": True,
-            "source": "environment",
+            "source": source,
             "client_id_hint": _client_id_hint(instance.pluggy_client_id),
             "active_credential_id": None,
             "updated_at": None,
@@ -279,7 +278,8 @@ async def adopt_legacy_pluggy_connections(
 
     # A matching Client ID is not enough: confirm the new profile can actually
     # read every existing Pluggy Item before changing any persistent pointer.
-    provider, _ = await resolve_provider(session, workspace_id, "pluggy", active.id)
+    settings, _ = await resolve_provider_settings(session, workspace_id, "pluggy", active.id)
+    provider = PluggyProvider(settings=settings)
     try:
         for connection in legacy_connections:
             await provider.get_accounts(connection.credentials or {})

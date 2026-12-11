@@ -1,8 +1,13 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useEffectEvent, useMemo, useRef, useState } from 'react'
 import { formatAccountMask, getAccountLabel, getAccountName } from '@/lib/account-utils'
 import { getConnectionName } from '@/lib/connection-utils'
-import { SYNC_FAILURE_MESSAGE_KEY, syncFailureAction, syncFailureCodeFromResponse } from '@/lib/sync-failure'
-import { Link, useNavigate } from 'react-router-dom'
+import {
+  isSyncGatewayTimeout,
+  SYNC_FAILURE_MESSAGE_KEY,
+  syncFailureAction,
+  syncFailureCodeFromResponse,
+} from '@/lib/sync-failure'
+import { Link, useLocation, useNavigate } from 'react-router-dom'
 import { useTranslation } from 'react-i18next'
 import { useDisplayLocale, useDateLocale } from '@/hooks/use-display-locale'
 import { useEffectiveTimezone } from '@/hooks/use-timezone'
@@ -12,6 +17,8 @@ import { accounts, assets, connections, currencies, plugins as pluginsApi } from
 import { creditCardCycleBoundaries } from '@/lib/credit-card-cycle'
 import { localDateString, todayInTimezone } from '@/lib/date-utils'
 import { extractApiError } from '@/lib/api-errors'
+import { fullCounter } from '@/lib/quota'
+import { useMyQuotas, useQuotaNotice } from '@/hooks/use-quota'
 import { invalidateFinancialQueries, invalidateSyncedRecords } from '@/lib/invalidate-queries'
 import { toast } from 'sonner'
 import { Button } from '@/components/ui/button'
@@ -27,8 +34,8 @@ import {
 import { DatePickerInput } from '@/components/ui/date-picker-input'
 import { Badge } from '@/components/ui/badge'
 import { Skeleton } from '@/components/ui/skeleton'
-import type { Account, BankConnection, InstalledPlugin, LoanAmortization, LoanRatePeriod, PluginConnection } from '@/types'
-import { RefreshCw, TriangleAlert, Unlink, Settings } from 'lucide-react'
+import type { Account, AccountConnectionLink, AccountConnectionLinkAction, BankConnection, InstalledPlugin, LoanAmortization, LoanRatePeriod, PluginConnection } from '@/types'
+import { RefreshCw, TriangleAlert, Unlink, Settings, Users } from 'lucide-react'
 import { AccountIcon, ConnectionLogo } from '@/components/account-icon'
 import { getAccountTypeConfig } from '@/lib/account-type-config'
 import { AccountPageActions } from '@/components/account-page-actions'
@@ -49,8 +56,9 @@ import { ConnectionSettingsDialog } from '@/components/connection-settings-dialo
 import { usePrivacyMode } from '@/hooks/use-privacy-mode'
 import { useAuth } from '@/contexts/auth-context'
 import { useCollectionFilter } from '@/contexts/collection-filter-context'
-import { useWorkspace } from '@/contexts/workspace-context'
+import { useHasModule, useWorkspace } from '@/contexts/workspace-context'
 import { formatCurrency } from '@/lib/format'
+import { billNotice } from '@/lib/card-bill-status'
 import { LOAN_COLLATERAL_TYPES } from '@/lib/property-equity'
 
 // Account types offered in the create/edit dialog. Shared between the manual
@@ -65,12 +73,28 @@ const ACCOUNT_TYPE_OPTIONS = [
   { value: 'wallet', labelKey: 'accounts.typeWallet' },
 ] as const
 
-function daysUntil(dateStr: string | null): number | null {
-  if (!dateStr) return null
-  const due = new Date(dateStr + 'T00:00:00')
-  const today = new Date()
-  today.setHours(0, 0, 0, 0)
-  return Math.round((due.getTime() - today.getTime()) / (1000 * 60 * 60 * 24))
+/** What the card's line says about its bill, after the account type. */
+function CardBillNotice({ card }: { card: Account }) {
+  const { t } = useTranslation()
+  const locale = useDisplayLocale()
+  const { mask } = usePrivacyMode()
+  const bill = card.current_bill
+  const notice = billNotice(t, bill, card.next_due_date)
+  if (!notice) return null
+  const tone =
+    notice.covered ? 'text-emerald-600'
+    : notice.days != null && notice.days <= 3 ? 'text-amber-600'
+    : 'text-muted-foreground'
+  return (
+    <>
+      {' · '}<span className={tone}>{notice.text}</span>
+      {!notice.covered && bill?.status === 'partial' && (
+        <> · <span className="tabular-nums">
+          {t('accounts.billRemaining', { amount: mask(formatCurrency(bill.remaining_amount, bill.currency, locale)) })}
+        </span></>
+      )}
+    </>
+  )
 }
 
 export default function AccountsPage() {
@@ -81,7 +105,33 @@ export default function AccountsPage() {
   const { mask } = usePrivacyMode()
   const { user } = useAuth()
   const { activeAccountIds } = useCollectionFilter()
-  const { canWrite } = useWorkspace()
+  const { canWrite, current: currentWorkspace } = useWorkspace()
+  const quotaNotice = useQuotaNotice()
+  // A new connection fills the number of the workspace's creator. When that is
+  // this account and it is already full, say so instead of opening the flow:
+  // the refusal would only come after the whole bank consent.
+  const connectionsFull = currentWorkspace?.created_by_user_id === user?.id
+    ? fullCounter(quotaNotice.quotas, 'max_bank_connections')
+    : null
+  const [connectorSelectOpen, setConnectorSelectOpen] = useState(false)
+  const openConnectBank = () =>
+    connectionsFull ? quotaNotice.show(connectionsFull, currentWorkspace) : setConnectorSelectOpen(true)
+  // The first-run conversation sends here to connect a bank: once the usage
+  // limits are known, it goes through the same check as the button, then the
+  // request leaves the history entry, so a reload doesn't repeat it.
+  const location = useLocation()
+  const connectRequested = Boolean((location.state as { connectBank?: boolean } | null)?.connectBank)
+  const { isFetched: quotasFetched } = useMyQuotas()
+  const connectRequestHandled = useRef<string | null>(null)
+  const onConnectRequest = useEffectEvent(() => {
+    if (canWrite) openConnectBank()
+  })
+  useEffect(() => {
+    if (!connectRequested || !quotasFetched || connectRequestHandled.current === location.key) return
+    connectRequestHandled.current = location.key
+    onConnectRequest()
+    navigate(location.pathname, { replace: true, state: null })
+  }, [connectRequested, quotasFetched, location.key, location.pathname, navigate])
   // The "Viewing" bar sits directly above this page, so its scope has to reach
   // the lists too — the sidebar was already filtered, this page was not.
   // null = no active collection = every account.
@@ -91,7 +141,6 @@ export default function AccountsPage() {
   const [dialogOpen, setDialogOpen] = useState(false)
   const [editingAccount, setEditingAccount] = useState<Account | null>(null)
   const [deletingId, setDeletingId] = useState<string | null>(null)
-  const [connectorSelectOpen, setConnectorSelectOpen] = useState(false)
   const [selectedProvider, setSelectedProvider] = useState<Provider | null>(null)
   const [settingsConnection, setSettingsConnection] = useState<BankConnection | null>(null)
   const [disconnectingConnection, setDisconnectingConnection] = useState<BankConnection | null>(null)
@@ -258,6 +307,12 @@ export default function AccountsPage() {
     },
     onError: (err) => {
       queryClient.invalidateQueries({ queryKey: ['connections'] })
+      // A gateway timeout (504) means a proxy stopped waiting for a long sync,
+      // not that the bank failed — the backend may still finish it (#2016).
+      if (isSyncGatewayTimeout(err)) {
+        toast.warning(t('accounts.syncTimedOut'))
+        return
+      }
       // The same translated message the connection card shows, never the
       // server's English detail; that stays only for an operator problem.
       const response = axios.isAxiosError(err) ? err.response : undefined
@@ -268,7 +323,17 @@ export default function AccountsPage() {
         return
       }
       if (response?.status === 409) {
-        toast.error(t('accounts.connectionDisconnected'))
+        const detailCode =
+          detail && typeof detail === 'object' && 'code' in detail
+            ? (detail as { code?: unknown }).code
+            : undefined
+        toast.error(
+          t(
+            detailCode === 'connection_reconnected'
+              ? 'accounts.connectionReconnected'
+              : 'accounts.connectionDisconnected',
+          ),
+        )
         return
       }
       const message = typeof detail === 'string' ? detail : detail?.message
@@ -280,11 +345,91 @@ export default function AccountsPage() {
     mutationFn: ({ id, keepAccounts }: { id: string; keepAccounts: boolean }) =>
       connections.delete(id, { keepAccounts }),
     onSuccess: (_data, { keepAccounts }) => {
+      // Also reads the usage limits again: a place in the bank connection limit may be free now.
       invalidateSyncedRecords(queryClient)
       setDisconnectingConnection(null)
       toast.success(t(keepAccounts ? 'accounts.disconnectedKept' : 'accounts.disconnected'))
     },
   })
+
+  const [pendingResolveLinkIds, setPendingResolveLinkIds] = useState<Set<string>>(() => new Set())
+  const resolveLinkMutation = useMutation({
+    mutationFn: ({
+      connectionId,
+      linkId,
+      action,
+    }: {
+      connectionId: string
+      linkId: string
+      action: AccountConnectionLinkAction
+    }) => connections.resolveAccountLink(connectionId, linkId, action),
+    onMutate: ({ linkId }) => {
+      setPendingResolveLinkIds((prev) => {
+        const next = new Set(prev)
+        next.add(linkId)
+        return next
+      })
+    },
+    onSuccess: (resolvedLink, { connectionId, linkId, action }) => {
+      queryClient.setQueryData<BankConnection[]>(['connections'], (prev) =>
+        prev?.map((conn) =>
+          conn.id !== connectionId
+            ? conn
+            : {
+                ...conn,
+                account_links: (conn.account_links ?? []).map((link) =>
+                  link.id === linkId ? resolvedLink : link,
+                ),
+              },
+        ),
+      )
+      invalidateFinancialQueries(queryClient)
+      toast.success(
+        t(action === 'confirm' ? 'accounts.jointAccountConfirmed' : 'accounts.jointAccountKeptSeparate'),
+      )
+    },
+    onError: (err) => {
+      toast.error(extractApiError(err, t('common.error')))
+    },
+    onSettled: async (_data, error, { linkId }) => {
+      try {
+        if (!error) {
+          await queryClient.invalidateQueries({ queryKey: ['connections'] })
+        }
+      } finally {
+        setPendingResolveLinkIds((prev) => {
+          if (!prev.has(linkId)) return prev
+          const next = new Set(prev)
+          next.delete(linkId)
+          return next
+        })
+      }
+    },
+  })
+
+  const activeLinksByAccountId = useMemo(() => {
+    const map = new Map<string, Map<string, AccountConnectionLink>>()
+    const add = (link: AccountConnectionLink) => {
+      if (link.status !== 'active') return
+      let byConn = map.get(link.account_id)
+      if (!byConn) {
+        byConn = new Map()
+        map.set(link.account_id, byConn)
+      }
+      byConn.set(link.connection_id, link)
+    }
+    for (const acc of accountsList ?? []) {
+      for (const link of acc.connection_links ?? []) add(link)
+    }
+    for (const conn of connectionsList ?? []) {
+      for (const link of conn.account_links ?? []) add(link)
+    }
+    const out = new Map<string, AccountConnectionLink[]>()
+    for (const [accountId, byConn] of map.entries()) {
+      out.set(accountId, [...byConn.values()])
+    }
+    return out
+  }, [accountsList, connectionsList])
 
   const openDisconnectDialog = (conn: BankConnection) => {
     setDeleteOnDisconnect(false)
@@ -294,6 +439,7 @@ export default function AccountsPage() {
   // thing left to do with it is to delete them.
   const alreadyDisconnected = disconnectingConnection?.status === 'disconnected'
   const deletingOnDisconnect = alreadyDisconnected || deleteOnDisconnect
+  const disconnectingName = disconnectingConnection ? getConnectionName(disconnectingConnection, t) : ''
 
   const createMutation = useMutation({
     mutationFn: (data: { name: string; type: string; balance?: number; currency?: string }) =>
@@ -356,8 +502,10 @@ export default function AccountsPage() {
   })
 
   const isLoading = accountsLoading || connectionsLoading
-  const manualAccounts = accountsList?.filter((a) => a.connection_id === null && inActiveCollection(a)) ?? []
-  const bankAccounts = accountsList?.filter((a) => a.connection_id !== null && inActiveCollection(a)) ?? []
+  const visibleAccounts = accountsList?.filter((a) => inActiveCollection(a)) ?? []
+  const manualAccounts = visibleAccounts.filter(
+    (a) => a.connection_id === null && !activeLinksByAccountId.has(a.id),
+  )
 
   return (
     <div className="space-y-6">
@@ -373,7 +521,7 @@ export default function AccountsPage() {
             <AccountPageActions
               canWrite={canWrite}
               onAddAccount={() => { setEditingAccount(null); setDialogOpen(true) }}
-              onConnectBank={() => setConnectorSelectOpen(true)}
+              onConnectBank={openConnectBank}
               onOpenCollections={() => navigate('/collections')}
             />
           </div>
@@ -400,13 +548,6 @@ export default function AccountsPage() {
                   const cycleTotal = sharedCreditCycleTotals.get(acc.id)
                   const displayedBalance = isCC && acc.shared_balance_group && cycleTotal != null ? cycleTotal : bal
                   const showsCycleTotal = isCC && acc.shared_balance_group && cycleTotal != null
-                  const dueIn = isCC ? daysUntil(acc.next_due_date) : null
-                  const dueText =
-                    dueIn == null ? null
-                      : dueIn < 0 ? t('accounts.overdue')
-                      : dueIn === 0 ? t('accounts.dueToday')
-                      : t('accounts.dueIn', { count: dueIn })
-                  const dueClass = dueIn != null && dueIn <= 3 ? 'text-amber-600' : 'text-muted-foreground'
                   const accountMask = formatAccountMask(acc)
                   return (
                     <div key={acc.id} className="group flex items-center px-5 py-3 hover:bg-muted/50 transition-colors">
@@ -418,7 +559,7 @@ export default function AccountsPage() {
                             {t(cfg.label)}
                             {accountMask && <> · <span className="tabular-nums">{accountMask}</span></>}
                             {acc.shared_balance_group && <> · <span>{t('accounts.sharedCreditBalance')}</span></>}
-                            {dueText && <> · <span className={dueClass}>{dueText}</span></>}
+                            {isCC && <CardBillNotice card={acc} />}
                           </p>
                         </div>
                       </Link>
@@ -464,7 +605,15 @@ export default function AccountsPage() {
           {connectionsList && connectionsList.length > 0 ? (
             <div className="space-y-3">
               {connectionsList.map((conn) => {
-                const connAccounts = bankAccounts.filter((a) => a.connection_id === conn.id)
+                const activeLinkedIds = new Set(
+                  (conn.account_links ?? [])
+                    .filter((l) => l.status === 'active')
+                    .map((l) => l.account_id),
+                )
+                const connAccounts = visibleAccounts.filter(
+                  (a) => a.connection_id === conn.id || activeLinkedIds.has(a.id),
+                )
+                const pendingLinks = (conn.account_links ?? []).filter((l) => l.status === 'pending')
                 const needsReconnect = conn.status !== 'active'
                 // An error state does not always mean the token is dead: an
                 // upstream auth issue can be fixed without re-pasting, so the
@@ -602,6 +751,85 @@ export default function AccountsPage() {
                         </div>
                       )}
                     </div>
+                    {/* Pending joint-account link candidates */}
+                    {pendingLinks.length > 0 && (
+                      <div
+                        className="px-5 py-3 bg-amber-500/10 border-b border-border space-y-2"
+                        data-testid="pending-account-links"
+                      >
+                        <p className="text-xs font-semibold text-amber-800 dark:text-amber-300">
+                          {t('accounts.pendingLinkCandidateTitle')}
+                        </p>
+                        {pendingLinks.map((link) => {
+                          const targetAcc =
+                            accountsList?.find((a) => a.id === link.account_id)
+                            ?? closedAccountsList?.find((a) => a.id === link.account_id)
+                          const targetConn = connectionsList?.find((c) => c.id === targetAcc?.connection_id)
+                          const fallbackMask = formatAccountMask({
+                            masked_number: link.account_masked_number,
+                          })
+                          const fallbackName = link.account_name ?? link.external_id
+                          const accountLabel = targetAcc
+                            ? getAccountLabel(targetAcc)
+                            : (fallbackMask ? `${fallbackName} ${fallbackMask}` : fallbackName)
+                          const connectionLabel = targetConn
+                            ? getConnectionName(targetConn, t)
+                            : (targetAcc?.institution_name ?? '')
+                          const linkBusy = pendingResolveLinkIds.has(link.id)
+                          return (
+                            <div
+                              key={link.id}
+                              className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between text-xs text-foreground"
+                            >
+                              <p className="text-muted-foreground">
+                                {connectionLabel
+                                  ? t('accounts.pendingLinkCandidateDesc', {
+                                      account: accountLabel,
+                                      connection: connectionLabel,
+                                    })
+                                  : t('accounts.pendingLinkCandidateDescNoConnection', {
+                                      account: accountLabel,
+                                    })}
+                              </p>
+                              {canWrite && (
+                                <div className="flex items-center gap-2 shrink-0">
+                                  <Button
+                                    size="sm"
+                                    variant="outline"
+                                    className="h-7 px-2.5 text-xs"
+                                    disabled={linkBusy}
+                                    onClick={() =>
+                                      resolveLinkMutation.mutate({
+                                        connectionId: conn.id,
+                                        linkId: link.id,
+                                        action: 'confirm',
+                                      })
+                                    }
+                                  >
+                                    {t('accounts.confirmJointAccount')}
+                                  </Button>
+                                  <Button
+                                    size="sm"
+                                    variant="ghost"
+                                    className="h-7 px-2.5 text-xs"
+                                    disabled={linkBusy}
+                                    onClick={() =>
+                                      resolveLinkMutation.mutate({
+                                        connectionId: conn.id,
+                                        linkId: link.id,
+                                        action: 'reject',
+                                      })
+                                    }
+                                  >
+                                    {t('accounts.keepSeparateAccount')}
+                                  </Button>
+                                </div>
+                              )}
+                            </div>
+                          )
+                        })}
+                      </div>
+                    )}
                     {/* Accounts list */}
                     {connAccounts.length > 0 ? (
                       <div className="divide-y divide-muted">
@@ -612,25 +840,27 @@ export default function AccountsPage() {
                           const cycleTotal = sharedCreditCycleTotals.get(acc.id)
                           const displayedBalance = isCC && acc.shared_balance_group && cycleTotal != null ? cycleTotal : bal
                           const showsCycleTotal = isCC && acc.shared_balance_group && cycleTotal != null
-                          const dueIn = isCC ? daysUntil(acc.next_due_date) : null
-                          const dueText =
-                            dueIn == null ? null
-                              : dueIn < 0 ? t('accounts.overdue')
-                              : dueIn === 0 ? t('accounts.dueToday')
-                              : t('accounts.dueIn', { count: dueIn })
-                          const dueClass = dueIn != null && dueIn <= 3 ? 'text-amber-600' : 'text-muted-foreground'
                           const accountMask = formatAccountMask(acc)
+                          const isJoint = (activeLinksByAccountId.get(acc.id)?.length ?? 0) > 1
                           return (
                             <div key={acc.id} className="group flex items-center px-5 py-3 hover:bg-muted/50 transition-colors">
                               <Link to={`/accounts/${acc.id}`} className="flex items-center gap-3 flex-1 min-w-0">
                                 <AccountIcon account={acc} />
                                 <div className="min-w-0 flex-1">
-                                  <p className="text-sm font-medium text-foreground truncate">{getAccountName(acc)}</p>
+                                  <div className="flex items-center gap-1.5 min-w-0">
+                                    <p className="text-sm font-medium text-foreground truncate">{getAccountName(acc)}</p>
+                                    {isJoint && (
+                                      <Badge variant="secondary" className="text-[10px] px-1.5 py-0 h-4 shrink-0 inline-flex items-center gap-1">
+                                        <Users className="h-2.5 w-2.5" />
+                                        {acc.connection_id === conn.id ? t('accounts.jointAccount') : t('accounts.jointSecondaryFeed')}
+                                      </Badge>
+                                    )}
+                                  </div>
                                   <p className="text-xs text-muted-foreground">
                                     {t(cfg.label)}
                                     {accountMask && <> · <span className="tabular-nums">{accountMask}</span></>}
                                     {acc.shared_balance_group && <> · <span>{t('accounts.sharedCreditBalance')}</span></>}
-                                    {dueText && <> · <span className={dueClass}>{dueText}</span></>}
+                                    {isCC && <CardBillNotice card={acc} />}
                                   </p>
                                 </div>
                               </Link>
@@ -747,10 +977,13 @@ export default function AccountsPage() {
             <DialogTitle>{t('accounts.confirmDisconnectTitle')}</DialogTitle>
           </DialogHeader>
           <p className="text-sm text-muted-foreground" data-testid="disconnect-description">
-            {t(
-              deletingOnDisconnect ? 'accounts.confirmDisconnectDesc' : 'accounts.confirmDisconnectKeepDesc',
-              { institution: disconnectingConnection ? getConnectionName(disconnectingConnection, t) : '' },
-            )}
+            {/* A plugin's connection is removed, not archived: there is nothing to reconnect later. */}
+            {disconnectingConnection?.plugin_connection_id && !deletingOnDisconnect
+              ? t('plugins.connections.removeBankHint', { name: disconnectingName })
+              : t(
+                  deletingOnDisconnect ? 'accounts.confirmDisconnectDesc' : 'accounts.confirmDisconnectKeepDesc',
+                  { institution: disconnectingName },
+                )}
           </p>
           {!alreadyDisconnected && (
             <label className="text-sm inline-flex items-center gap-2 cursor-pointer">
@@ -983,6 +1216,7 @@ export function AccountDialog({
   const { t } = useTranslation()
   const { user } = useAuth()
   const timeZone = useEffectiveTimezone()
+  const hasModule = useHasModule()
   const userCurrency = user?.preferences?.currency_display ?? 'USD'
   const { data: supportedCurrencies } = useQuery({
     queryKey: ['currencies'],
@@ -992,7 +1226,7 @@ export function AccountDialog({
   const { data: assetsList } = useQuery({
     queryKey: ['assets'],
     queryFn: () => assets.list(),
-    enabled: open,
+    enabled: open && hasModule('assets'),
   })
   const [name, setName] = useState(account?.name ?? '')
   const [displayName, setDisplayName] = useState(account?.display_name ?? '')
