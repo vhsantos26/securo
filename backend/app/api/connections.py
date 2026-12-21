@@ -1,5 +1,6 @@
 import logging
 import uuid
+from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -33,6 +34,7 @@ from app.schemas.bank_connection import (
     OAuthUrlRequest,
     OAuthUrlResponse,
     ReauthUrlResponse,
+    ReconnectTokenRequest,
     ReconnectTokenResponse,
 )
 from app.services import connection_service, provider_credential_service, quota_service
@@ -77,7 +79,8 @@ async def create_connect_token(
     """Create a connect token for widget-based bank connection flows."""
     try:
         token_data = await connection_service.create_connect_token(
-            data.provider, ctx.user_id, session=session, workspace_id=ctx.workspace.id
+            data.provider, ctx.user_id, session=session, workspace_id=ctx.workspace.id,
+            oauth_redirect_uri=data.oauth_redirect_uri,
         )
         return ConnectTokenResponse(**token_data)
     except ProviderNotConfiguredError as e:
@@ -331,10 +334,13 @@ async def sync_connection(
 @router.post("/{connection_id}/reconnect-token", response_model=ReconnectTokenResponse)
 async def get_reconnect_token(
     connection_id: uuid.UUID,
+    data: Optional[ReconnectTokenRequest] = None,
     ctx: WorkspaceContext = Depends(current_writable_workspace),
     session: AsyncSession = Depends(get_async_session),
 ):
     """Get a connect token for reconnecting an errored/expired connection.
+
+    The body is optional: a native app sends its ``oauth_redirect_uri``.
 
     Write-gated: the token this hands out re-links a bank connection, which
     is the same capability `get_reauth_url` above grants and gates. A
@@ -359,11 +365,14 @@ async def get_reconnect_token(
         token_data = await connection_service.create_connect_token(
             connection.provider, ctx.user_id, item_id=item_id, session=session,
             workspace_id=ctx.workspace.id, credential_id=connection.provider_credential_id,
+            oauth_redirect_uri=data.oauth_redirect_uri if data else None,
             prefer_environment_for_legacy=connection.provider_credential_id is None,
         )
         return ReconnectTokenResponse(**token_data)
     except ProviderNotConfiguredError as e:
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(e))
+    except ValueError as e:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
     except Exception:
         raise _unexpected(
             status.HTTP_500_INTERNAL_SERVER_ERROR, PROVIDER_FAILED, "create reconnect token"
