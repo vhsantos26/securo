@@ -3,7 +3,7 @@ FROM python:3.14-slim AS builder
 # Use PyPI for the pinned build tool so the VPS can build without GHCR.
 # The runtime stage only receives the application environment.
 # renovate: datasource=pypi depName=uv
-RUN pip install --no-cache-dir --only-binary=:all: --no-deps uv==0.13.10
+RUN pip install --no-cache-dir --only-binary=:all: --no-deps uv==0.13.15
 
 # The environment lives outside /app so the development bind mount of
 # ./backend (docker-compose.yml) can't hide it, nor a host .venv leak in.
